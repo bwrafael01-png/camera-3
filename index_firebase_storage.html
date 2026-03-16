@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Câmera entre celulares</title>
+<style>
+body{margin:0;background:#0f1115;color:#fff;font-family:Arial,sans-serif;text-align:center}
+h1{margin:20px 0}
+.container{max-width:980px;margin:auto;padding:20px}
+.controls{margin-bottom:20px}
+input,button,select{width:100%;padding:14px;margin-top:8px;border-radius:10px;border:none;font-size:16px;box-sizing:border-box}
+button{background:#0a84ff;color:#fff;font-weight:bold;cursor:pointer}
+.secondary{background:#2d333d}.danger{background:#ff3b30}.success{background:#22c55e}
+.videos{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+video,canvas{width:100%;background:#000;border-radius:10px}
+.status{margin-top:10px;color:#7fd1ff;min-height:24px}
+.block{background:#171b22;border-radius:12px;padding:16px;margin-top:16px;text-align:left}
+.block h3{margin:0 0 12px 0;text-align:center}
+.linkbox a{color:#7fd1ff;word-break:break-all}
+.history-item{padding:10px;border-radius:10px;background:#10141a;margin-top:10px}
+.history-item a{color:#7fd1ff}
+.small{font-size:13px;color:#b8c0cc;line-height:1.5}
+@media(max-width:700px){.videos{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>Câmera entre celulares</h1>
+
+  <div class="controls">
+    <input id="room" placeholder="Código da sala" value="sala1">
+
+    <select id="camera">
+      <option value="user">Frontal</option>
+      <option value="environment">Traseira</option>
+    </select>
+
+    <button onclick="entrar()">Entrar na sala</button>
+    <button class="secondary" onclick="trocarCamera()">Trocar câmera</button>
+    <button class="secondary" onclick="mostrarRemota()">Ver só câmera remota</button>
+    <button class="secondary" onclick="mostrarAmbas()">Ver duas câmeras</button>
+    <button class="success" onclick="gravar()">Gravar as 2 câmeras</button>
+    <button class="danger" onclick="pararGravacao()">Parar gravação e enviar</button>
+
+    <div id="status" class="status">Aguardando...</div>
+  </div>
+
+  <div class="videos">
+    <video id="local" autoplay muted playsinline></video>
+    <video id="remote" autoplay playsinline></video>
+  </div>
+
+  <h3 style="margin-top:20px;">Prévia do vídeo final</h3>
+  <canvas id="mixCanvas" width="1280" height="720"></canvas>
+
+  <div class="block linkbox">
+    <h3>Último vídeo enviado</h3>
+    <div id="videoLink" class="small">Nenhum vídeo enviado ainda.</div>
+  </div>
+
+  <div class="block">
+    <h3>Player do último vídeo</h3>
+    <video id="uploadedVideo" controls playsinline style="display:none;"></video>
+    <div id="playerHint" class="small">Quando a gravação terminar, o vídeo aparecerá aqui.</div>
+  </div>
+
+  <div class="block">
+    <h3>Histórico de vídeos</h3>
+    <div id="history" class="small">Carregando histórico...</div>
+  </div>
+
+  <div class="block small">
+    Para funcionar, ative o <strong>Firebase Storage</strong> no seu projeto e publique este arquivo no GitHub Pages ou abra em um servidor HTTPS.
+  </div>
+</div>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import { getDatabase, ref, set, get, push, onValue, onChildAdded, query, orderByChild, limitToLast } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
+import { getStorage, ref as storageRef, uploadBytes, getDownloadURL } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-storage.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyCYpfQT7vygcoWBFrL1XmaSyyrHBCB3_-I",
+  authDomain: "camera-celular.firebaseapp.com",
+  databaseURL: "https://camera-celular-default-rtdb.firebaseio.com",
+  projectId: "camera-celular",
+  storageBucket: "camera-celular.firebasestorage.app",
+  messagingSenderId: "997178695033",
+  appId: "1:997178695033:web:f6c77219e88ba2ff1c23a8"
+};
+
+const app = initializeApp(firebaseConfig);
+const db = getDatabase(app);
+const storage = getStorage(app);
+
+let pc;
+let stream;
+let room;
+let recorder = null;
+let chunks = [];
+let drawLoopId = null;
+let currentFacingMode = "user";
+let mixedAudioContext = null;
+
+const localVideo = document.getElementById("local");
+const remoteVideo = document.getElementById("remote");
+const canvas = document.getElementById("mixCanvas");
+const ctx = canvas.getContext("2d");
+const videoLink = document.getElementById("videoLink");
+const uploadedVideo = document.getElementById("uploadedVideo");
+const playerHint = document.getElementById("playerHint");
+const historyEl = document.getElementById("history");
+
+function status(t){
+  document.getElementById("status").innerText = t;
+}
+
+async function camera() {
+  if (stream) {
+    stream.getTracks().forEach(track => track.stop());
+  }
+
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: currentFacingMode },
+    audio: true
+  });
+
+  localVideo.srcObject = stream;
+  await localVideo.play().catch(() => {});
+}
+
+function createPeer() {
+  pc = new RTCPeerConnection({
+    iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+  });
+
+  stream.getTracks().forEach(track => {
+    pc.addTrack(track, stream);
+  });
+
+  pc.ontrack = async (e) => {
+    remoteVideo.srcObject = e.streams[0];
+    await remoteVideo.play().catch(() => {});
+    status("Conectado");
+  };
+
+  pc.onicecandidate = (e) => {
+    if (e.candidate) {
+      push(ref(db, "rooms/" + room + "/candidates"), {
+        candidate: e.candidate.toJSON()
+      });
+    }
+  };
+}
+
+window.entrar = async function() {
+  try {
+    room = document.getElementById("room").value.trim();
+    if (!room) {
+      status("Digite o código da sala");
+      return;
+    }
+
+    await camera();
+    createPeer();
+
+    const offerRef = ref(db, "rooms/" + room + "/offer");
+    const answerRef = ref(db, "rooms/" + room + "/answer");
+    const candRef = ref(db, "rooms/" + room + "/candidates");
+
+    const snap = await get(offerRef);
+
+    if (!snap.exists()) {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await set(offerRef, { sdp: offer });
+
+      onValue(answerRef, async (s) => {
+        if (s.val() && !pc.currentRemoteDescription) {
+          await pc.setRemoteDescription(new RTCSessionDescription(s.val().sdp));
+          status("Conectado");
+        }
+      });
+    } else {
+      await pc.setRemoteDescription(new RTCSessionDescription(snap.val().sdp));
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      await set(answerRef, { sdp: answer });
+      status("Conectado");
+    }
+
+    onChildAdded(candRef, async (s) => {
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(s.val().candidate));
+      } catch (err) {
+        console.log("Erro ICE:", err);
+      }
+    });
+
+    startCanvasPreview();
+  } catch (err) {
+    console.error(err);
+    status("Erro ao entrar na sala");
+  }
+};
+
+window.trocarCamera = async function() {
+  try {
+    currentFacingMode = currentFacingMode === "user" ? "environment" : "user";
+    document.getElementById("camera").value = currentFacingMode;
+
+    await camera();
+
+    if (pc) {
+      const senders = pc.getSenders();
+      const videoTrack = stream.getVideoTracks()[0];
+      const audioTrack = stream.getAudioTracks()[0];
+
+      const videoSender = senders.find(s => s.track && s.track.kind === "video");
+      const audioSender = senders.find(s => s.track && s.track.kind === "audio");
+
+      if (videoSender && videoTrack) await videoSender.replaceTrack(videoTrack);
+      if (audioSender && audioTrack) await audioSender.replaceTrack(audioTrack);
+    }
+
+    status("Câmera trocada");
+  } catch (err) {
+    console.error(err);
+    status("Erro ao trocar câmera");
+  }
+};
+
+window.mostrarRemota = function() {
+  localVideo.style.display = "none";
+};
+
+window.mostrarAmbas = function() {
+  localVideo.style.display = "block";
+};
+
+function drawCover(video, x, y, w, h, label) {
+  if (!video || video.readyState < 2) {
+    ctx.fillStyle = "#111";
+    ctx.fillRect(x, y, w, h);
+    ctx.fillStyle = "#999";
+    ctx.font = "28px Arial";
+    ctx.fillText(label + " aguardando...", x + 20, y + 50);
+    return;
+  }
+
+  const vw = video.videoWidth || 640;
+  const vh = video.videoHeight || 480;
+  const videoRatio = vw / vh;
+  const boxRatio = w / h;
+
+  let sx, sy, sw, sh;
+
+  if (videoRatio > boxRatio) {
+    sh = vh;
+    sw = vh * boxRatio;
+    sx = (vw - sw) / 2;
+    sy = 0;
+  } else {
+    sw = vw;
+    sh = vw / boxRatio;
+    sx = 0;
+    sy = (vh - sh) / 2;
+  }
+
+  ctx.drawImage(video, sx, sy, sw, sh, x, y, w, h);
+  ctx.fillStyle = "rgba(0,0,0,0.45)";
+  ctx.fillRect(x, y, 180, 42);
+  ctx.fillStyle = "#fff";
+  ctx.font = "24px Arial";
+  ctx.fillText(label, x + 14, y + 28);
+}
+
+function renderCanvas() {
+  const W = canvas.width;
+  const H = canvas.height;
+
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, W, H);
+
+  drawCover(localVideo, 0, 0, W / 2, H, "Local");
+  drawCover(remoteVideo, W / 2, 0, W / 2, H, "Remota");
+
+  ctx.fillStyle = "rgba(0,0,0,0.4)";
+  ctx.fillRect(W - 290, H - 50, 280, 40);
+  ctx.fillStyle = "#fff";
+  ctx.font = "20px Arial";
+  ctx.fillText(new Date().toLocaleString(), W - 275, H - 22);
+
+  drawLoopId = requestAnimationFrame(renderCanvas);
+}
+
+function startCanvasPreview() {
+  if (drawLoopId) cancelAnimationFrame(drawLoopId);
+  renderCanvas();
+}
+
+function getSupportedMimeType() {
+  const types = [
+    "video/webm;codecs=vp9,opus",
+    "video/webm;codecs=vp8,opus",
+    "video/webm",
+    "video/mp4"
+  ];
+
+  for (const type of types) {
+    if (window.MediaRecorder && MediaRecorder.isTypeSupported(type)) {
+      return type;
+    }
+  }
+  return "";
+}
+
+function buildMixedAudioTrack() {
+  if (mixedAudioContext) {
+    mixedAudioContext.close().catch(() => {});
+    mixedAudioContext = null;
+  }
+
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return null;
+
+  mixedAudioContext = new AudioCtx();
+  const destination = mixedAudioContext.createMediaStreamDestination();
+  let hasAudio = false;
+
+  if (stream && stream.getAudioTracks().length) {
+    const localAudio = mixedAudioContext.createMediaStreamSource(new MediaStream(stream.getAudioTracks()));
+    localAudio.connect(destination);
+    hasAudio = true;
+  }
+
+  if (remoteVideo.srcObject && remoteVideo.srcObject.getAudioTracks().length) {
+    const remoteAudio = mixedAudioContext.createMediaStreamSource(new MediaStream(remoteVideo.srcObject.getAudioTracks()));
+    remoteAudio.connect(destination);
+    hasAudio = true;
+  }
+
+  if (!hasAudio) return null;
+  return destination.stream.getAudioTracks()[0] || null;
+}
+
+async function saveVideoMeta(data) {
+  await push(ref(db, "videos"), data);
+}
+
+function showVideo(url, fileName) {
+  videoLink.innerHTML = `<a href="${url}" target="_blank">Abrir ${fileName}</a>`;
+  uploadedVideo.src = url;
+  uploadedVideo.style.display = "block";
+  playerHint.style.display = "none";
+}
+
+function loadHistory() {
+  const q = query(ref(db, "videos"), orderByChild("createdAt"), limitToLast(10));
+
+  onValue(q, (snap) => {
+    if (!snap.exists()) {
+      historyEl.innerHTML = "Nenhum vídeo salvo ainda.";
+      return;
+    }
+
+    const items = [];
+    snap.forEach(child => {
+      items.push({ id: child.key, ...child.val() });
+    });
+
+    items.reverse();
+
+    historyEl.innerHTML = items.map(item => {
+      const date = item.createdAt ? new Date(item.createdAt).toLocaleString() : "Sem data";
+      return `
+        <div class="history-item">
+          <div><strong>${item.fileName || "vídeo"}</strong></div>
+          <div>${date}</div>
+          <div style="margin-top:6px;"><a href="${item.url}" target="_blank">Abrir vídeo</a></div>
+        </div>
+      `;
+    }).join("");
+  });
+}
+
+window.gravar = async function() {
+  try {
+    if (recorder && recorder.state !== "inactive") {
+      status("A gravação já está em andamento");
+      return;
+    }
+
+    startCanvasPreview();
+
+    const mimeType = getSupportedMimeType();
+    if (!mimeType) {
+      status("Seu navegador não suporta gravação aqui");
+      return;
+    }
+
+    const canvasStream = canvas.captureStream(25);
+    const tracks = [...canvasStream.getVideoTracks()];
+
+    const mixedAudioTrack = buildMixedAudioTrack();
+    if (mixedAudioTrack) {
+      tracks.push(mixedAudioTrack);
+    }
+
+    const mixedStream = new MediaStream(tracks);
+    chunks = [];
+
+    recorder = new MediaRecorder(mixedStream, {
+      mimeType,
+      videoBitsPerSecond: 2500000
+    });
+
+    recorder.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) {
+        chunks.push(e.data);
+      }
+    };
+
+    recorder.onstop = async () => {
+      try {
+        if (!chunks.length) {
+          status("Nenhum dado foi gravado");
+          return;
+        }
+
+        const finalMimeType = recorder.mimeType || mimeType || "video/webm";
+        const ext = finalMimeType.includes("mp4") ? "mp4" : "webm";
+        const fileName = `video_${Date.now()}.${ext}`;
+        const fullPath = `gravacoes/${fileName}`;
+        const blob = new Blob(chunks, { type: finalMimeType });
+
+        status("Enviando vídeo para o Firebase...");
+
+        const fileRef = storageRef(storage, fullPath);
+        await uploadBytes(fileRef, blob, { contentType: finalMimeType });
+        const url = await getDownloadURL(fileRef);
+
+        await saveVideoMeta({
+          fileName,
+          path: fullPath,
+          url,
+          mimeType: finalMimeType,
+          room: room || "sem-sala",
+          createdAt: new Date().toISOString()
+        });
+
+        showVideo(url, fileName);
+        status("Vídeo salvo no Firebase com sucesso");
+      } catch (err) {
+        console.error(err);
+        status("Erro ao enviar vídeo para o Firebase");
+      }
+    };
+
+    recorder.start(1000);
+    status("Gravando as 2 câmeras...");
+  } catch (err) {
+    console.error(err);
+    status("Erro ao iniciar gravação");
+  }
+};
+
+window.pararGravacao = function() {
+  if (recorder && recorder.state !== "inactive") {
+    status("Finalizando vídeo...");
+    recorder.stop();
+  }
+};
+
+loadHistory();
+</script>
+</body>
+</html>
